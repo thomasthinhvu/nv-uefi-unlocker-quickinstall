@@ -1,16 +1,17 @@
-# quick-deploy-usb.ps1 - one-click deploy of the nv-uefi-unlocker USB stick.
+# quick-deploy-usb.ps1 - one-click deploy of the nv-uefi-unlocker USB stick (Windows).
 #
-# Put this file NEXT TO make-usbroot.ps1 in the extracted release folder
-# (the folder that also holds EFI\, LICENSE and SHA256SUMS.txt), then run:
+# Run it from any folder, as a normal user (no admin needed):
 #
 #   powershell -ExecutionPolicy Bypass -File .\quick-deploy-usb.ps1
 #
 # What it does:
-#   1. Checks the release folder and verifies SHA256SUMS.txt for the files it has.
-#   2. Lists removable FAT32 volumes and asks you to pick one by letter.
-#   3. Asks you to type the exact confirmation text before writing anything.
-#   4. Runs make-usbroot.ps1 for THIS machine's NVIDIA GPUs and copies the
+#   1. Downloads the official release zip from the upstream GitHub project.
+#   2. Verifies the zip's SHA256 against the pinned value below. Stops on mismatch.
+#   3. Lists removable FAT32 volumes and asks you to pick one by letter.
+#   4. Asks you to type the exact confirmation text before writing anything.
+#   5. Runs make-usbroot.ps1 for the NVIDIA GPUs in THIS machine and copies the
 #      result onto the chosen stick with -InstallTo.
+#   6. Deletes its own temporary work folder when it finishes successfully.
 #
 # What it never does:
 #   - It never formats a volume.
@@ -20,53 +21,59 @@
 #
 # Optional parameters:
 #   -Drive E        skip the menu and use E: (still asks for confirmation)
-#   -Family 40      pass through to make-usbroot.ps1 (default: detect locally)
+#   -Family 40      pass through to make-usbroot.ps1 (default: detect this machine)
+#   -KeepWork       keep the downloaded release folder after success
 
 [CmdletBinding()]
 param(
     [string]$Drive = "",
-    [string]$Family = ""
+    [string]$Family = "",
+    [switch]$KeepWork
 )
 
 $ErrorActionPreference = "Stop"
+
+# ---- Pinned release -------------------------------------------------------
+$ReleaseVersion = "2.2.1"
+$ReleaseUrl     = "https://github.com/physicsdolphin/nv-uefi-unlocker/releases/download/v$ReleaseVersion/nv-uefi-unlocker-v$ReleaseVersion.zip"
+$ReleaseSha256  = "581fb4106a884c38f5a3b5049dab4aef88f32c3c396c35744068806eac19584e"
 
 function Write-Step($msg) { Write-Host ""; Write-Host "== $msg" -ForegroundColor Cyan }
 function Write-Warn2($msg) { Write-Host "!! $msg" -ForegroundColor Yellow }
 function Fail($msg) { Write-Host "XX $msg" -ForegroundColor Red; exit 1 }
 
-# ---- 0. Basic environment -------------------------------------------------
+# ---- 0. Environment -------------------------------------------------------
 Write-Step "Checking PowerShell version"
 if ($PSVersionTable.PSVersion.Major -lt 5) { Fail "PowerShell 5 or newer is required." }
 Write-Host ("PowerShell " + $PSVersionTable.PSVersion)
+# Older PowerShell 5.1 builds default to TLS 1.0/1.1, which GitHub rejects.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# ---- 1. Release folder ----------------------------------------------------
-$ReleaseDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Maker = Join-Path $ReleaseDir "make-usbroot.ps1"
-Write-Step "Checking release folder: $ReleaseDir"
-if (-not (Test-Path -LiteralPath $Maker)) {
-    Fail "make-usbroot.ps1 not found next to this script. Copy this script into the extracted release folder."
-}
+# ---- 1. Download and verify the release -----------------------------------
+$WorkDir = Join-Path $env:LOCALAPPDATA "nv-uefi-unlocker-deploy"
+$ZipPath = Join-Path $WorkDir "nv-uefi-unlocker-v$ReleaseVersion.zip"
+$ExtractDir = Join-Path $WorkDir "release"
 
-$SumsFile = Join-Path $ReleaseDir "SHA256SUMS.txt"
-if (Test-Path -LiteralPath $SumsFile) {
-    $bad = 0; $checked = 0
-    foreach ($line in Get-Content -LiteralPath $SumsFile) {
-        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
-            $want = $matches[1].ToLower()
-            $rel  = $matches[2]
-            $full = Join-Path $ReleaseDir $rel
-            if (Test-Path -LiteralPath $full -PathType Leaf) {
-                $got = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLower()
-                $checked++
-                if ($got -ne $want) { $bad++; Write-Warn2 "HASH MISMATCH: $rel" }
-            }
-        }
-    }
-    Write-Host "Checked $checked file(s) against SHA256SUMS.txt; mismatches: $bad"
-    if ($bad -gt 0) { Fail "Hash mismatch. Re-download the release zip and extract it again." }
-} else {
-    Write-Warn2 "SHA256SUMS.txt not found; skipping hash check."
+Write-Step "Downloading release v$ReleaseVersion"
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+if (Test-Path -LiteralPath $ExtractDir) { Remove-Item -LiteralPath $ExtractDir -Recurse -Force }
+Invoke-WebRequest -Uri $ReleaseUrl -OutFile $ZipPath -UseBasicParsing
+
+Write-Step "Verifying SHA256"
+$got = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLower()
+if ($got -ne $ReleaseSha256) {
+    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+    Fail "Hash mismatch. Expected $ReleaseSha256, got $got. Download discarded; nothing was written to a USB."
 }
+Write-Host "OK: hash matches the pinned v$ReleaseVersion release."
+
+Write-Step "Extracting release"
+Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
+$makerFile = Get-ChildItem -LiteralPath $ExtractDir -Recurse -Filter "make-usbroot.ps1" | Select-Object -First 1
+if (-not $makerFile) { Fail "make-usbroot.ps1 not found inside the release zip." }
+$ReleaseDir = $makerFile.DirectoryName
+$Maker = $makerFile.FullName
+Write-Host "Release folder: $ReleaseDir"
 
 # ---- 2. Pick the USB stick ------------------------------------------------
 Write-Step "Looking for removable FAT32 volumes"
@@ -99,8 +106,9 @@ $TargetRoot = $Drive + ":\"
 # ---- 3. Explicit confirmation --------------------------------------------
 Write-Step "About to copy the unlock files onto $TargetRoot"
 Write-Host "Volume label: '$($target.VolumeName)'  size: $([math]::Round($target.Size / 1GB, 2)) GB"
-Write-Host "Files on the stick are NOT formatted. The maker only adds/replaces its own files."
+Write-Host "Files on the stick are NOT formatted. The maker only adds or replaces its own files."
 Write-Warn2 "Make sure this is the USB stick and not a data drive."
+Write-Warn2 "Unlocking is unofficial and runs at your own risk. Read the upstream README first."
 $confirm = Read-Host "Type  DEPLOY $Drive  (exactly) to continue, anything else cancels"
 if ($confirm -ne ("DEPLOY " + $Drive)) { Write-Host "Cancelled. Nothing was written."; exit 0 }
 
@@ -123,9 +131,19 @@ $loader = Join-Path $TargetRoot "EFI\BOOT\BOOTX64.EFI"
 if (Test-Path -LiteralPath $loader -PathType Leaf) {
     Write-Host "OK: $loader is present." -ForegroundColor Green
 } else {
-    Fail "EFI\BOOT\BOOTX64.EFI is missing on $TargetRoot. The build did not finish."
+    Fail "EFI\BOOT\BOOTX64.EFI is missing on $TargetRoot. The build did not finish. Work folder kept at $WorkDir."
 }
 Get-ChildItem -LiteralPath $TargetRoot -Force | Select-Object Mode, Length, Name | Format-Table -AutoSize
+
+# ---- 6. Clean up our own work folder -------------------------------------
+if (-not $KeepWork) {
+    Write-Step "Removing temporary work folder"
+    # Only remove the folder this script created under LOCALAPPDATA.
+    if ($WorkDir -like "*\nv-uefi-unlocker-deploy") {
+        Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "Removed $WorkDir"
+    }
+}
 
 Write-Step "Done"
 Write-Host "Next steps:"

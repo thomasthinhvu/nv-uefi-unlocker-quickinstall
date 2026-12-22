@@ -1,6 +1,7 @@
 ## My Modification update
 
 - [26-12-22]
+  - **Quick deploy:** script now downloads the pinned v2.2.1 release itself, verifies SHA256, works for any user, and removes its temp folder after success.
   - **Quick deploy:** added `quick-deploy-usb.ps1` (one-click Windows deploy for the USB stick, runs `make-usbroot.ps1` for this machine and copies to a chosen FAT32 removable drive; no formatting, typed confirmation required).
   - **Docs:** added `QUICK-DEPLOY.md` with usage steps.
 
